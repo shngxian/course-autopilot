@@ -329,9 +329,10 @@ install();
  * 老师推题整窗错过（P26）。
  * 本 SW 不受页面节流限制。心跳流程：
  *   1) 课堂页的用户脚本启动时（及每 5s）发 {t:'lesson-hb'} 注册消息，
- *      SW 记下 tabId 并写入 storage.session（SW 被杀重启后注册不丢）
- *   2) SW 每 10s 对已注册标签执行 chrome.scripting.executeScript（MAIN 世界），
- *      调用用户脚本暴露的 window.__ocs_ykt_lesson_tick（检测→AI→回填→提交主循环）
+ *      SW 记下 tabId 并写入 storage.local（扩展重载也不丢，陈旧条目心跳循环自清）
+ *   2) SW 每 3s 对已注册标签执行 chrome.scripting.executeScript（MAIN 世界），
+ *      调用用户脚本暴露的 window.__ocs_ykt_lesson_tick（检测→AI→回填→提交主循环）。
+ *      3s 高频唤醒维持页面事实前台（WebSocket 不断线），老师推题即时送达
  *   3) 注入本身会唤醒冻结的渲染进程；标签页被整页丢弃（discarded）时直接重载回课堂
  */
 const LESSON_TABS_KEY = 'mur_lesson_tabs';
@@ -339,7 +340,9 @@ const lessonTabs = new Map();
 
 async function loadLessonTabs() {
 	try {
-		const st = await chrome.storage.session.get(LESSON_TABS_KEY);
+		// storage.local：扩展重载/更新后注册表不丢（session 版会被扩展重载清空，
+		// 2026-12-03 实测扩展重载后课堂页收不进注册）。陈旧条目由心跳循环自清。
+		const st = await chrome.storage.local.get(LESSON_TABS_KEY);
 		for (const [id, ts] of Object.entries((st && st[LESSON_TABS_KEY]) || {})) {
 			lessonTabs.set(Number(id), ts);
 		}
@@ -349,7 +352,7 @@ loadLessonTabs();
 
 async function saveLessonTabs() {
 	try {
-		await chrome.storage.session.set({ [LESSON_TABS_KEY]: Object.fromEntries(lessonTabs) });
+		await chrome.storage.local.set({ [LESSON_TABS_KEY]: Object.fromEntries(lessonTabs) });
 	} catch (e) {}
 }
 
@@ -368,13 +371,70 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
 	}
 });
 
-setInterval(async () => {
+/**
+ * 看门狗主循环（2026-12-03 重写）：
+ * 对每个已注册课堂标签：
+ *   a) chrome.tabs.get 失败 = 标签已关 → 清注册
+ *   b) discarded = 被浏览器丢弃 → 直接重载回课堂
+ *   c) lesson-hb 断流 >20s（正常每 5s 一次）= 页面被整体冻结，
+ *      3s 注入救不回来 → tabs.reload 解冻 + 重新同步老师当前画面
+ *   d) 其余情况（页面活着）→ 注入调用 tick 主循环
+ *
+ * 运行载体（双保险，MV3 SW 30s 空闲会被杀，setInterval 不算活动）：
+ *   - setInterval 3s：页面清醒时 hb 消息本身会不断续命 SW → 本循环常驻、3s 精度
+ *   - chrome.alarms 每 0.5min：SW 被杀后由浏览器强制唤醒再跑看门狗（保底）
+ *     （manifest 已加 alarms 权限）
+ *
+ * 可观测性：每轮往 storage.local 写 mur_wd_beat（计数+时间+注册表大小）。
+ * 下节课若再漏题，读它就能定位是 SW 没醒、注册表空、还是 reload 分支没走到。
+ */
+async function runWatchdog() {
 	try {
-		if (!lessonTabs.size) return;
+		await loadLessonTabs(); // 每轮先确保注册表加载完成（修复 alarm 唤醒竞态：
+		// SW 冷启动时异步加载未完成、lessonTabs 为空 → 旧代码直接 return 空转）
+		if (!lessonTabs.size) {
+			try {
+				await chrome.storage.local.set({ mur_wd_beat: { n: (await chrome.storage.local.get('mur_wd_beat'))['mur_wd_beat']?.n || 0, empty: true, ts: Date.now() } });
+			} catch (e) {}
+			return;
+		}
+		const beat = ((await chrome.storage.local.get('mur_wd_beat'))['mur_wd_beat'] || {});
+		const n = (beat.n || 0) + 1;
+		try {
+			await chrome.storage.local.set({ mur_wd_beat: { n: n, ts: Date.now(), tabs: lessonTabs.size } });
+		} catch (e) {}
+		const now = Date.now();
+		const lastReloadAt = (await chrome.storage.local.get('mur_last_reload'))['mur_last_reload'] || 0;
 		for (const tabId of Array.from(lessonTabs.keys())) {
+			// 标签真被关闭 → 清注册；冻结期注入偶发失败 → 保留重试
+			// （一次注入失败就放弃会永久失去唤醒，回到后台冻结漏题——2026-11-19 P30 教训）
+			let tabClosed = false;
+			try {
+				await chrome.tabs.get(tabId);
+			} catch (e) {
+				tabClosed = true;
+			}
+			if (tabClosed) {
+				lessonTabs.delete(tabId);
+				saveLessonTabs();
+				continue;
+			}
 			try {
 				const tab = await chrome.tabs.get(tabId);
 				if (tab.discarded) {
+					chrome.tabs.reload(tabId);
+					continue;
+				}
+				// 冻结看门狗（2026-12-03）：正常页面每 5s 发一次 lesson-hb；
+				// Chrome 把后台页整体冻结时连注入都无法唤醒（hb 断流），
+				// 注入重试救不回来 → 直接重载：重载=解冻+重新同步老师当前画面。
+				// 20s 阈值：健康页（5s 心跳）永不触发；冻结页 20-25s 内解冻回同步，
+				// 赶得上 30s 作答窗口。20s 重载节流防止刷屏。
+				const lastHb = lessonTabs.get(tabId) || 0;
+				if (now - lastHb > 20000 && now - lastReloadAt > 20000) {
+					try {
+						await chrome.storage.local.set({ mur_last_reload: now });
+					} catch (e) {}
 					chrome.tabs.reload(tabId);
 					continue;
 				}
@@ -387,11 +447,17 @@ setInterval(async () => {
 						} catch (e) {}
 					}
 				});
-			} catch (e) {
-				// 标签已关/权限不足等：从注册表移除，等页面刷新后重新注册
-				lessonTabs.delete(tabId);
-				saveLessonTabs();
-			}
+			} catch (e) {}
 		}
 	} catch (e) {}
-}, 10000);
+}
+
+// 快路径：SW 存活期间 3s 一轮（页面清醒时 hb 消息持续为 SW 续命）
+setInterval(runWatchdog, 3000);
+
+// 保底路径：MV3 SW 30s 空闲被杀后，alarms 由浏览器强制唤醒 SW 再跑看门狗。
+// periodInMinutes 最小 0.5（30s）——冻结页最坏 ~40s 内被 reload 解冻回同步。
+chrome.alarms.create('lesson-watchdog', { periodInMinutes: 0.5, delayInMinutes: 0.5 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+	if (alarm && alarm.name === 'lesson-watchdog') runWatchdog();
+});

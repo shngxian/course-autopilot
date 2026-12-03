@@ -32,8 +32,11 @@ const SUBMIT_TEXT = /^(提交|提交答案|确定|确认|交卷|保存|submit)$/
  */
 const SIDEBAR_SELECTOR = '[class*="cards__nav"]';
 
-/** 题目作答已结束的标志文案（结束后再点提交无效，也别浪费 AI 调用） */
-const ENDED_TEXT = /作答已结束|已结束作答|答题已结束/;
+/** 题目作答已结束/不可作答的标志文案（结束后再点提交无效，也别浪费 AI 调用） */
+const ENDED_TEXT = /作答已结束|已结束作答|答题已结束/i;
+/** 学生端接收超时（2026-11-19 实测）：题目数据没在时限内送达客户端，
+ * 这道题根本无法作答，但幻灯片会一直停在屏幕上——不跳过的话会反复问 AI（每次 90s 超时空答案） */
+const UNANSWERABLE_TEXT = /receivertimeout|接收超时/i;
 
 function inSidebar(el: Element | null): boolean {
 	try {
@@ -549,6 +552,8 @@ export function createLessonAnswerScript() {
 				cache: new Map<string, SearchInformation[]>(),
 				/** AI 空答案退避：上次拿不到答案的时间（同题 15s 内不重问） */
 				emptyAt: new Map<string, number>(),
+				/** 结束态观察期：key → 首次看到结束态文字的时间（15s 后才定性，防加载瞬态误杀） */
+				endedSeen: new Map<string, number>(),
 				snapshotTaken: false,
 				status: (s: string) => {
 					statusEl.textContent = s;
@@ -556,6 +561,24 @@ export function createLessonAnswerScript() {
 			};
 
 			const answerSeparators = ['\n', ',', '，', ';', '；', '、', ' '];
+
+			/**
+			 * 持久化 done 集：提交后自动回同步会重载页面（见 scheduleResync），
+			 * 重载后靠 localStorage 里的 done key 认出已处理过的旧题——
+			 * 不重复答、也不会陷入「重载→重答→再重载」死循环。
+			 */
+			const DONE_LS_KEY = 'ocs_ykt_lesson_done';
+			try {
+				for (const k of JSON.parse(localStorage.getItem(DONE_LS_KEY) || '[]')) ctx.done.add(String(k));
+			} catch {}
+			const markDone = (key: string) => {
+				ctx.done.add(key);
+				try {
+					const arr = JSON.parse(localStorage.getItem(DONE_LS_KEY) || '[]');
+					arr.push(key);
+					localStorage.setItem(DONE_LS_KEY, JSON.stringify(arr.slice(-80)));
+				} catch {}
+			};
 
 			/**
 			 * 跨标签页租约选主（2026-11-16 实测修复）：
@@ -859,6 +882,28 @@ export function createLessonAnswerScript() {
 				return true;
 			};
 
+			/**
+			 * 提交后自动回同步（2026-12-03，修复「答一漏一」模式）：
+			 * 三节课实测同一模式——我们交卷快（全班前几名），老师随即关本题推下一题，
+			 * 而后台窗口的取题/切页跟不上：下一题渲染成 receivertimeout 或画面停在旧题
+			 * → 下一题整窗错过。
+			 * 提交成功 5 秒后画面若还停在同一题（视图没跟随老师），重载页面强制重新
+			 * 同步——重载后 WS 全新、直接落到老师正在放的题；重载后靠持久化 done 集
+			 * 认出已答的旧题（不重复答），真正的新题正常走全链路。
+			 */
+			const scheduleResync = (p: Detected) => {
+				const key = p.key;
+				setTimeout(() => {
+					try {
+						const cur = detect();
+						if (cur && cur.key === key) {
+							log('info', '提交 5s 后视图仍停在本题，重载页面同步老师当前画面');
+							location.reload();
+						}
+					} catch {}
+				}, 5000);
+			};
+
 			/** 快速点击：有 CDP 守护进程走真实点击（通常 <200ms），没有就直接 JS 点击（避免 3 秒降级等待） */
 			const quickClick = async (el: HTMLElement) => {
 				const top: any = window.top;
@@ -889,7 +934,7 @@ export function createLessonAnswerScript() {
 				const btn = p.submitBtn;
 				if (!btn) return;
 				await quickClick(btn);
-				ctx.done.add(p.key);
+				markDone(p.key);
 				ctx.status(`倒计时兜底：已选第 ${idx + 1} 项并提交`);
 				await $.sleep(500);
 				// 快速点掉可能的二次确认
@@ -909,11 +954,33 @@ export function createLessonAnswerScript() {
 			};
 
 			const solve = async (p: Detected) => {
-				// 作答已结束的题（老师关闭后留在放映区）：跳过，别浪费 AI 也别误点提交
-				if (ENDED_TEXT.test(textOf(p.root))) {
-					ctx.done.add(p.key);
-					log('info', '题目已结束，跳过', { key: p.key });
+				// 结束/超时态观察期（2026-12-03 修复加载瞬态误杀）：
+				// 看门狗重载页面的瞬间，题目数据还在拉取，幻灯片会先渲染出
+				// 「student.receivertimeout」占位状态 → 旧逻辑立刻永久标记跳过，
+				// 等数据到位、按钮出现时 done 已生效 → 真题被误杀（15:07 实测）。
+				// 所以结束态必须观察 15s 再定性：加载瞬态几秒内会转成可交互（正常作答），
+				// 持续 15s 仍是结束态的才是真结束/真超时（不烧 AI）。
+				const rootText = textOf(p.root);
+				const endedLike = ENDED_TEXT.test(rootText) || UNANSWERABLE_TEXT.test(rootText);
+				// 「提交答案」按钮在场 = 题目此刻可作答：任何结束/超时文字都只是
+				// Vue 复用节点留下的残留（15:07 误杀教训），绝不允许跳过
+				if (endedLike && !p.submitBtn) {
+					const first = ctx.endedSeen.get(p.key) || 0;
+					if (!first) {
+						ctx.endedSeen.set(p.key, Date.now());
+						log('info', UNANSWERABLE_TEXT.test(rootText) ? '疑似接收超时，观察 15s 再定性' : '疑似已结束，观察 15s 再定性', { key: p.key });
+						return;
+					}
+					if (Date.now() - first < 15000) return; // 观察期内，静默
+					markDone(p.key);
+					ctx.status(UNANSWERABLE_TEXT.test(rootText) ? '该题接收超时，无法作答，已跳过' : '题目已结束，跳过');
+					log('info', UNANSWERABLE_TEXT.test(rootText) ? '接收超时题（持续15s），定性跳过' : '题目已结束（持续15s），定性跳过', { key: p.key });
 					return;
+				}
+				// 状态已离开结束态（占位→可交互的正常过渡）：清观察标记，正常作答
+				if (ctx.endedSeen.has(p.key)) {
+					ctx.endedSeen.delete(p.key);
+					log('info', '结束态已解除，按活题处理', { key: p.key });
 				}
 				// 题目还没解锁且没开预答题：不浪费 AI 额度
 				if (!p.submitBtn && !cfg.preAnswer) return;
@@ -983,7 +1050,7 @@ export function createLessonAnswerScript() {
 					const n = (ctx.attempts.get(p.key) || 0) + 1;
 					ctx.attempts.set(p.key, n);
 					if (n >= 3) {
-						ctx.done.add(p.key);
+						markDone(p.key);
 						ctx.status('回填失败，已放弃（详见日志）');
 						log('error', '回填失败 3 次，放弃该题', { key: p.key });
 					} else {
@@ -993,11 +1060,13 @@ export function createLessonAnswerScript() {
 				}
 
 				if (cfg.autoSubmit) {
-					await doSubmit(p);
-					ctx.done.add(p.key);
+					const submitOk = await doSubmit(p);
+					markDone(p.key);
 					ctx.status(`已提交（选中 ${selected} 项）`);
+					// 提交成功 → 5s 后自动回同步老师当前画面（修「答一漏一」，见 scheduleResync）
+					if (submitOk) scheduleResync(p);
 				} else {
-					ctx.done.add(p.key);
+					markDone(p.key);
 					ctx.status('已填好，等你手动提交');
 				}
 			};
